@@ -1,0 +1,87 @@
+:root {
+    --bg-main: #FFFFFF;        /* Основной фон */
+    --bg-secondary: #D2F6E7;   /* Дополнительный фон (шапка, карточки, футер) */
+    --accent-color: #70B2AF;   /* Акцентирование внимания (кнопки, ссылки) */
+    --low-stock-bg: #ff8080;   /* Подсветка товаров с остатком <= 3 */
+    
+    --text-main: #222222;      /* Цвет основного текста */
+    --font-main: 'Calibri', sans-serif;
+}
+
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body {
+    font-family: var(--font-main);
+    background-color: var(--bg-main);
+    color: var(--text-main);
+    line-height: 1.5;
+}
+
+input, select, textarea, button {
+    font-family: inherit;
+}
+
+.page-title, h1 {
+    font-size: 28px;
+    font-weight: bold;
+    margin-bottom: 0;
+}
+
+.header {
+    background-color: var(--bg-secondary);
+    padding: 15px 30px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.app-logo {
+    display: block;
+    max-height: 60px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    filter: none !important;
+}
+
+.btn-primary {
+    display: inline-block;
+    background-color: var(--accent-color);
+    color: #FFFFFF;
+    font-family: var(--font-main);
+    font-size: 16px;
+    font-weight: bold;
+    padding: 10px 20px;
+    border: none;
+    border-radius: 5px;
+    cursor: pointer;
+    text-decoration: none;
+    transition: opacity 0.2s ease;
+}
+
+.btn-primary:hover {
+    opacity: 0.85;
+}
+
+.secondary-block, .product-card {
+    background-color: var(--bg-secondary);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+}
+
+.product-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 20px;
+    padding: 20px;
+}
+
+.product-card.low-stock,
+tr.low-stock {
+    background-color: var(--low-stock-bg) !important;
+}

@@ -1,0 +1,2457 @@
+
+
+=== FILE: app/Http/Controllers/Controller.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+abstract class Controller
+{
+    //
+}
+
+
+=== FILE: app/Http/Controllers/AuthController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+
+class AuthController extends Controller
+{
+    // Показать форму входа
+    public function showLogin()
+    {
+        return view('auth.login');
+    }
+
+    // Обработка входа (по логину, телефону или email)
+    public function login(Request $request)
+    {
+        $request->validate([
+            'login'    => 'required|string',
+            'password' => 'required|string',
+        ]);
+
+        $loginInput = $request->input('login');
+        $password   = $request->input('password');
+
+        // Определяем, что ввел пользователь: email, телефон или логин
+        $fieldType = filter_var($loginInput, FILTER_VALIDATE_EMAIL)
+            ? 'email'
+            : (preg_match('/^[0-9\+\-\(\)\s]+$/', $loginInput) ? 'phone' : 'login');
+
+        if (Auth::attempt([$fieldType => $loginInput, 'password' => $password])) {
+            $request->session()->regenerate();
+            return redirect()->intended('/');
+        }
+
+        return back()->withErrors([
+            'login' => 'Неверный логин, телефон, email или пароль.',
+        ])->onlyInput('login');
+    }
+
+    // Показ 1-го шага
+    public function showStep1()
+    {
+        return view('auth.register-step1');
+    }
+
+    // Обработка 1-го шага
+    public function postStep1(Request $request)
+    {
+        $validated = $request->validate([
+            'login' => 'required|string|max:255|unique:users',
+            'phone' => 'nullable|string|max:20|unique:users',
+            'email' => 'nullable|email|max:255|unique:users',
+        ]);
+
+        // Сохраняем данные первого шага в сессию
+        $request->session()->put('registration_step1', $validated);
+
+        return redirect()->route('register.step2');
+    }
+
+    // Показ 2-го шага
+    public function showStep2(Request $request)
+    {
+        // Если пользователь зашел на 2-й шаг напрямую, возвращаем на 1-й
+        if (!$request->session()->has('registration_step1')) {
+            return redirect()->route('register');
+        }
+
+        return view('auth.register-step2');
+    }
+
+    // Обработка 2-го шага и создание пользователя
+    public function postStep2(Request $request)
+    {
+        $step1Data = $request->session()->get('registration_step1');
+
+        if (!$step1Data) {
+            return redirect()->route('register');
+        }
+
+        $step2Data = $request->validate([
+            'surname'    => 'required|string|max:255',
+            'name'       => 'required|string|max:255',
+            'patronymic' => 'nullable|string|max:255',
+            'password'   => 'required|string|min:4|confirmed',
+        ]);
+
+        $user = User::create([
+            'login'      => $step1Data['login'],
+            'phone'      => $step1Data['phone'] ?? null,
+            'email'      => $step1Data['email'] ?? null,
+            'surname'    => $step2Data['surname'],
+            'name'       => $step2Data['name'],
+            'patronymic' => $step2Data['patronymic'] ?? null,
+            'password'   => Hash::make($step2Data['password']),
+            'role'       => 'user',
+        ]);
+
+        // Очищаем сессию и авторизуем пользователя
+        $request->session()->forget('registration_step1');
+        Auth::login($user);
+
+       return redirect('/')->with('success', 'Регистрация прошла успешно!');
+    }
+
+    // Выход из системы
+    public function logout(Request $request)
+    {
+        Auth::logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+        return redirect('/');
+    }
+
+        // Показать форму восстановления пароля
+    public function showForgotPassword()
+    {
+        return view('auth.forgot-password');
+    }
+
+    // Обработка восстановления пароля
+    public function resetPassword(Request $request)
+    {
+        $request->validate([
+            'login'    => 'required|string',
+            'surname'  => 'required|string',
+            'name'     => 'required|string',
+            'password' => 'required|string|min:4|confirmed',
+        ]);
+
+        $loginInput = trim($request->input('login'));
+
+        // Ищем пользователя по логину, email или телефону
+        $user = User::where('login', $loginInput)
+            ->orWhere('email', $loginInput)
+            ->orWhere('phone', $loginInput)
+            ->first();
+
+        // Проверяем совпадение фамилии и имени для подтверждения личности
+        if (!$user || 
+            mb_strtolower(trim($user->surname)) !== mb_strtolower(trim($request->surname)) || 
+            mb_strtolower(trim($user->name)) !== mb_strtolower(trim($request->name))) {
+            return back()->withErrors([
+                'login' => 'Пользователь с указанными логином/телефоном/email и ФИО не найден.',
+            ])->withInput($request->except('password', 'password_confirmation'));
+        }
+
+        // Обновляем пароль и сразу авторизовываем пользователя
+        $user->update([
+            'password' => Hash::make($request->password),
+        ]);
+
+        Auth::login($user);
+
+        return redirect('/')->with('success', 'Пароль успешно восстановлен!');
+    }
+}
+
+
+=== FILE: app/Http/Controllers/ProductController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+
+class ProductController extends Controller
+{
+    public function index(Request $request)
+    {
+        // Загружаем товары вместе с их размерами и остатками
+        $query = Product::with('variants');
+
+        // Фильтрация, поиск и сортировка доступны ТОЛЬКО авторизованным (по ТЗ)
+        if (Auth::check()) {
+            // 1. Поиск по наименованию или описанию
+            if ($request->filled('search')) {
+                $search = $request->input('search');
+                $query->where(function ($q) use ($search) {
+                    $q->where('name', 'like', "%{$search}%")
+                      ->orWhere('description', 'like', "%{$search}%");
+                });
+            }
+
+            // 2. Фильтрация по категории
+            if ($request->filled('category')) {
+                $query->where('category', $request->input('category'));
+            }
+
+            // 3. Фильтрация по производителю
+            if ($request->filled('manufacturer')) {
+                $query->where('manufacturer', $request->input('manufacturer'));
+            }
+
+            // 4. Сортировка по цене
+            if ($request->input('sort') === 'price_asc') {
+                $query->orderBy('price', 'asc');
+            } elseif ($request->input('sort') === 'price_desc') {
+                $query->orderBy('price', 'desc');
+            }
+
+            // Фильтрация по подкатегории
+            if ($request->filled('subcategory')) {
+                $query->where('subcategory', $request->input('subcategory'));
+            }
+        }
+
+        $products = $query->get();
+
+        // Передаем товары в Blade-шаблон
+        return view('products.index', compact('products'));
+    }
+}
+
+
+=== FILE: app/Http/Controllers/CartController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\ProductVariant;
+use Illuminate\Http\Request;
+
+class CartController extends Controller
+{
+    // Просмотр корзины
+    public function index()
+    {
+        $cart = session()->get('cart', []);
+        $total = 0;
+
+        foreach ($cart as $item) {
+            $total += $item['price'] * $item['quantity'];
+        }
+
+        return view('cart.index', compact('cart', 'total'));
+    }
+
+    // Добавление в корзину
+    public function add(Request $request)
+    {
+        $request->validate([
+            'variant_id' => 'required|exists:product_variants,id',
+            'quantity'   => 'nullable|integer|min:1',
+        ]);
+
+        $variant = ProductVariant::with('product')->findOrFail($request->variant_id);
+        $qty = $request->input('quantity', 1);
+
+        $cart = session()->get('cart', []);
+        $currentQty = isset($cart[$variant->id]) ? $cart[$variant->id]['quantity'] : 0;
+
+        // Проверка, чтобы не заказать больше, чем есть в наличии
+        if ($currentQty + $qty > $variant->stock) {
+            return back()->with('error', 'Недостаточно товара на складе (доступно: ' . $variant->stock . ' шт.)');
+        }
+
+        $cart[$variant->id] = [
+            'variant_id'   => $variant->id,
+            'product_id'   => $variant->product->id,
+            'name'         => $variant->product->name,
+            'manufacturer' => $variant->product->manufacturer,
+            'size'         => $variant->size,
+            'price'        => $variant->product->price,
+            'image'        => $variant->product->image,
+            'stock'        => $variant->stock,
+            'quantity'     => $currentQty + $qty,
+        ];
+
+        session()->put('cart', $cart);
+
+        return back()->with('success', 'Товар добавлен в корзину!');
+    }
+
+    // Изменение количества
+    public function update(Request $request, $variantId)
+    {
+        $cart = session()->get('cart', []);
+
+        if (isset($cart[$variantId])) {
+            $newQty = (int) $request->input('quantity');
+            $variant = ProductVariant::find($variantId);
+
+            if ($newQty <= 0) {
+                unset($cart[$variantId]);
+            } elseif ($variant && $newQty <= $variant->stock) {
+                $cart[$variantId]['quantity'] = $newQty;
+            } else {
+                return back()->with('error', 'Превышено доступное количество на складе.');
+            }
+
+            session()->put('cart', $cart);
+        }
+
+        return back()->with('success', 'Количество обновлено.');
+    }
+
+    // Удаление позиции из корзины
+    public function remove($variantId)
+    {
+        $cart = session()->get('cart', []);
+
+        if (isset($cart[$variantId])) {
+            unset($cart[$variantId]);
+            session()->put('cart', $cart);
+        }
+
+        return back()->with('success', 'Товар удален из корзины.');
+    }
+
+    public function clear()
+    {
+        session()->forget('cart');
+    
+        return back()->with('success', 'Корзина очищена.');
+    }
+}
+
+
+=== FILE: app/Http/Controllers/OrderController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Order;
+use App\Models\ProductVariant;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+
+class OrderController extends Controller
+{
+    public function store(Request $request)
+    {
+        $cart = session()->get('cart', []);
+
+        if (empty($cart)) {
+            return redirect()->route('cart.index')->with('error', 'Ваша корзина пуста.');
+        }
+
+        try {
+            DB::transaction(function () use ($cart) {
+                $totalPrice = 0;
+
+                // Проверяем актуальные остатки на складе и считаем итоговую сумму
+                foreach ($cart as $variantId => $item) {
+                    $variant = ProductVariant::lockForUpdate()->findOrFail($variantId);
+
+                    if ($variant->stock < $item['quantity']) {
+                        throw new \Exception("Недостаточно товара «{$item['name']}» (размер {$item['size']}) на складе.");
+                    }
+
+                    $totalPrice += $item['price'] * $item['quantity'];
+                }
+
+                $user = Auth::user();
+
+                // Создаем заказ с ФИО текущего пользователя
+                $order = Order::create([
+                    'user_id'           => $user->id,
+                    'client_surname'    => $user->surname,
+                    'client_name'       => $user->name,
+                    'client_patronymic' => $user->patronymic,
+                    'total_price'       => $totalPrice,
+                    'status'            => 'Новый',
+                ]);
+
+                // Сохраняем товарные позиции заказа и уменьшаем остатки
+                foreach ($cart as $variantId => $item) {
+                    $order->items()->create([
+                        'product_variant_id' => $variantId,
+                        'quantity'           => $item['quantity'],
+                        'price_per_unit'     => $item['price'],
+                    ]);
+
+                    ProductVariant::where('id', $variantId)->decrement('stock', $item['quantity']);
+                }
+            });
+
+            // Очищаем корзину после успешного оформления заказа
+            session()->forget('cart');
+
+            return redirect()->route('profile')->with('success', 'Заказ успешно оформлен!');
+
+        } catch (\Exception $e) {
+            return redirect()->route('cart.index')->with('error', $e->getMessage());
+        }
+    }
+
+    public function cancel(Order $order)
+    {
+        // Проверяем, что заказ принадлежит текущему пользователю
+        if ($order->user_id !== Auth::id()) {
+            abort(403);
+        }
+
+        // Отменить можно только новый заказ
+        if ($order->status !== 'Новый') {
+            return back()->with('error', 'Этот заказ уже нельзя отменить.');
+        }
+
+        DB::transaction(function () use ($order) {
+            // Возвращаем товары обратно на склад
+            foreach ($order->items as $item) {
+                if ($item->product_variant_id) {
+                    ProductVariant::where('id', $item->product_variant_id)
+                        ->increment('stock', $item->quantity);
+                }
+            }
+
+            // Меняем статус заказа на "Отменен"
+            $order->update(['status' => 'Отменен']);
+        });
+
+        return back()->with('success', "Заказ №{$order->id} отменён, товары возвращены в наличие.");
+    }
+}
+
+
+=== FILE: app/Http/Controllers/ProfileController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+
+class ProfileController extends Controller
+{
+    // Страница профиля + история заказов
+    public function index()
+    {
+        $user = Auth::user();
+        $orders = $user->orders()->with('items.variant.product')->latest()->get();
+
+        return view('profile.index', compact('user', 'orders'));
+    }
+
+    // Редактирование личных данных (ФИО, email, телефон)
+    public function update(Request $request)
+    {
+        $user = Auth::user();
+
+        $validated = $request->validate([
+            'surname'    => 'required|string|max:255',
+            'name'       => 'required|string|max:255',
+            'patronymic' => 'nullable|string|max:255',
+            'email'      => 'nullable|email|max:255|unique:users,email,' . $user->id,
+            'phone'      => 'nullable|string|max:20|unique:users,phone,' . $user->id,
+        ]);
+
+        $user->update($validated);
+
+        return back()->with('success', 'Личные данные успешно обновлены!');
+    }
+
+    // Изменение пароля
+    public function updatePassword(Request $request)
+    {
+        $request->validate([
+            'current_password' => 'required|current_password',
+            'password'         => 'required|string|min:4|confirmed',
+        ]);
+
+        Auth::user()->update([
+            'password' => Hash::make($request->password),
+        ]);
+
+        return back()->with('success', 'Пароль успешно изменён!');
+    }
+}
+
+
+=== FILE: app/Http/Controllers/AdminOrderController.php ===
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Order;
+use App\Models\ProductVariant;
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class AdminOrderController extends Controller
+{
+    // Список всех заказов
+    public function index()
+    {
+        $orders = Order::with('items.variant.product')->orderBy('created_at', 'desc')->get();
+        return view('admin.orders.index', compact('orders'));
+    }
+
+    // Состав конкретного заказа
+    public function show(Order $order)
+    {
+        $order->load('items.variant.product');
+        return view('admin.orders.show', compact('order'));
+    }
+
+    // Форма создания нового заказа (Менеджер + Админ)
+    public function create()
+    {
+        $users = User::all();
+        $variants = ProductVariant::with('product')->where('stock', '>', 0)->get();
+        return view('admin.orders.create', compact('users', 'variants'));
+    }
+
+    // Сохранение нового заказа с списанием остатков
+    public function store(Request $request)
+    {
+        $request->validate([
+            'client_surname'    => 'required|string|max:100',
+            'client_name'       => 'required|string|max:100',
+            'client_patronymic' => 'nullable|string|max:100',
+            'user_id'           => 'nullable|exists:users,id',
+            'items'             => 'required|array|min:1',
+            'items.*.variant_id'=> 'required|exists:product_variants,id',
+            'items.*.quantity'  => 'required|integer|min:1',
+        ]);
+
+        try {
+            DB::transaction(function () use ($request) {
+                $totalPrice = 0;
+                $preparedItems = [];
+
+                foreach ($request->items as $row) {
+                    $variant = ProductVariant::with('product')->lockForUpdate()->findOrFail($row['variant_id']);
+                    $qty = (int) $row['quantity'];
+
+                    if ($variant->stock < $qty) {
+                        throw new \Exception("Недостаточно товара «{$variant->product->name}» (размер {$variant->size}). Доступно: {$variant->stock} шт.");
+                    }
+
+                    $price = $variant->product->price;
+                    $totalPrice += $price * $qty;
+
+                    $preparedItems[] = [
+                        'variant_id' => $variant->id,
+                        'quantity'   => $qty,
+                        'price'      => $price,
+                    ];
+
+                    $variant->decrement('stock', $qty);
+                }
+
+                $order = Order::create([
+                    'user_id'           => $request->user_id,
+                    'client_surname'    => $request->client_surname,
+                    'client_name'       => $request->client_name,
+                    'client_patronymic' => $request->client_patronymic,
+                    'total_price'       => $totalPrice,
+                    'status'            => 'Новый',
+                ]);
+
+                foreach ($preparedItems as $item) {
+                    $order->items()->create([
+                        'product_variant_id' => $item['variant_id'],
+                        'quantity'           => $item['quantity'],
+                        'price_per_unit'     => $item['price'],
+                    ]);
+                }
+            });
+
+            return redirect()->route('admin.orders')->with('success', 'Заказ успешно создан!');
+        } catch (\Exception $e) {
+            return back()->withInput()->with('error', $e->getMessage());
+        }
+    }
+
+    // Форма редактирования заказа (Только Админ)
+    public function edit(Order $order)
+    {
+        $order->load('items.variant.product');
+        $variants = ProductVariant::with('product')->get();
+        return view('admin.orders.edit', compact('order', 'variants'));
+    }
+
+    // Сохранение изменений заказа (Только Админ)
+    public function update(Request $request, Order $order)
+    {
+        $validated = $request->validate([
+            'client_surname'     => 'required|string|max:100',
+            'client_name'        => 'required|string|max:100',
+            'client_patronymic'  => 'nullable|string|max:100',
+            'status'             => 'required|string|max:50',
+            'items'              => 'required|array|min:1',
+            'items.*.variant_id' => 'required|exists:product_variants,id',
+            'items.*.quantity'   => 'required|integer|min:1',
+        ]);
+
+        try {
+            DB::transaction(function () use ($validated, $order) {
+                // 1. Если заказ не был отменён ранее — временно возвращаем старые позиции на склад
+                if ($order->status !== 'Отменен') {
+                    foreach ($order->items as $oldItem) {
+                        ProductVariant::where('id', $oldItem->product_variant_id)
+                            ->increment('stock', $oldItem->quantity);
+                    }
+                }
+
+                // Удаляем старые строки заказа
+                $order->items()->delete();
+
+                $totalPrice = 0;
+
+                // 2. Записываем обновлённый состав заказа
+                foreach ($validated['items'] as $row) {
+                    $variant = ProductVariant::with('product')->lockForUpdate()->findOrFail($row['variant_id']);
+                    $qty = (int) $row['quantity'];
+
+                    // Если новый статус не "Отменен" — проверяем наличие и списываем со склада
+                    if ($validated['status'] !== 'Отменен') {
+                        if ($variant->stock < $qty) {
+                            throw new \Exception("Недостаточно товара «{$variant->product->name}» (размер {$variant->size}). Доступно: {$variant->stock} шт.");
+                        }
+                        $variant->decrement('stock', $qty);
+                    }
+
+                    $price = $variant->product->price;
+                    $totalPrice += $price * $qty;
+
+                    $order->items()->create([
+                        'product_variant_id' => $variant->id,
+                        'quantity'           => $qty,
+                        'price_per_unit'     => $price,
+                    ]);
+                }
+
+                // 3. Обновляем шапку заказа
+                $order->update([
+                    'client_surname'    => $validated['client_surname'],
+                    'client_name'       => $validated['client_name'],
+                    'client_patronymic' => $validated['client_patronymic'],
+                    'status'            => $validated['status'],
+                    'total_price'       => $totalPrice,
+                ]);
+            });
+
+            return redirect()->route('admin.orders')->with('success', "Заказ №{$order->id} успешно обновлён!");
+        } catch (\Exception $e) {
+            return back()->withInput()->with('error', $e->getMessage());
+        }
+    }
+
+    // Удаление заказа с возвратом остатков (Менеджер + Админ)
+    public function destroy(Order $order)
+    {
+        DB::transaction(function () use ($order) {
+            // Возвращаем остатки, если заказ ещё не был отменён
+            if ($order->status !== 'Отменен') {
+                foreach ($order->items as $item) {
+                    ProductVariant::where('id', $item->product_variant_id)->increment('stock', $item->quantity);
+                }
+            }
+            $order->items()->delete();
+            $order->delete();
+        });
+
+        return redirect()->route('admin.orders')->with('success', 'Заказ удалён, остатки возвращены на склад.');
+    }
+}
+
+
+=== FILE: app/Http/Middleware/RoleMiddleware.php ===
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+class RoleMiddleware
+{
+    public function handle(Request $request, Closure $next, string ...$roles): Response
+    {
+        if (!auth()->check() || !in_array(auth()->user()->role, $roles)) {
+            abort(403, 'Доступ запрещён');
+        }
+
+        return $next($request);
+    }
+}
+
+
+=== FILE: app/Models/User.php ===
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+class User extends Authenticatable
+{
+    use Notifiable;
+
+    // ВСТАВЬТЕ ЭТОТ БЛОК СЮДА:
+    protected $fillable = [
+        'login',
+        'surname',
+        'name',
+        'patronymic',
+        'email',
+        'phone',
+        'password',
+        'role',
+    ];
+
+    protected $hidden = [
+        'password',
+        'remember_token',
+    ];
+
+    public function orders()
+    {
+        return $this->hasMany(Order::class);
+    }
+}
+
+
+=== FILE: app/Models/Product.php ===
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Product extends Model
+{
+    protected $fillable = [
+        'category', 'subcategory', 'image', 'name', 
+        'manufacturer', 'description', 'composition', 'price'
+    ];
+
+    public function variants()
+    {
+        return $this->hasMany(ProductVariant::class);
+    }
+
+    // Суммарное количество по всем размерам модели
+    public function getTotalStockAttribute()
+    {
+        return $this->variants->sum('stock');
+    }
+}
+
+
+
+=== FILE: app/Models/ProductVariant.php ===
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class ProductVariant extends Model
+{
+    protected $fillable = ['product_id', 'size', 'stock'];
+
+    public function product()
+    {
+        return $this->belongsTo(Product::class);
+    }
+}
+
+
+=== FILE: app/Models/Order.php ===
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Order extends Model
+{
+    protected $fillable = [
+        'user_id',
+        'client_surname',
+        'client_name',
+        'client_patronymic',
+        'total_price',
+        'status',
+    ];
+
+    public function items()
+    {
+        return $this->hasMany(OrderItem::class);
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
+}
+
+
+=== FILE: app/Models/OrderItem.php ===
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class OrderItem extends Model
+{
+    protected $fillable = [
+        'order_id',
+        'product_variant_id',
+        'quantity',
+        'price_per_unit',
+    ];
+
+    public function variant()
+    {
+        return $this->belongsTo(ProductVariant::class, 'product_variant_id');
+    }
+}
+
+
+=== FILE: database/migrations/0001_01_01_000000_create_users_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('login')->unique();
+            $table->string('email')->unique()->nullable();
+            $table->string('phone')->unique()->nullable();
+            $table->string('password');
+            $table->string('surname');      // Фамилия
+            $table->string('name');         // Имя
+            $table->string('patronymic')->nullable(); // Отчество
+            $table->enum('role', ['user', 'manager', 'admin'])->default('user');
+            $table->timestamps();
+        });
+
+        Schema::create('password_reset_tokens', function (Blueprint $table) {
+            $table->string('email')->primary();
+            $table->string('token');
+            $table->timestamp('created_at')->nullable();
+        });
+
+        Schema::create('sessions', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->foreignId('user_id')->nullable()->index();
+            $table->string('ip_address', 45)->nullable();
+            $table->text('user_agent')->nullable();
+            $table->longText('payload');
+            $table->integer('last_activity')->index();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('users');
+        Schema::dropIfExists('password_reset_tokens');
+        Schema::dropIfExists('sessions');
+    }
+};
+
+
+=== FILE: database/migrations/0001_01_01_000001_create_cache_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('cache', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->mediumText('value');
+            $table->bigInteger('expiration')->index();
+        });
+
+        Schema::create('cache_locks', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->string('owner');
+            $table->bigInteger('expiration')->index();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('cache');
+        Schema::dropIfExists('cache_locks');
+    }
+};
+
+
+=== FILE: database/migrations/0001_01_01_000002_create_jobs_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('jobs', function (Blueprint $table) {
+            $table->id();
+            $table->string('queue')->index();
+            $table->longText('payload');
+            $table->unsignedTinyInteger('attempts');
+            $table->unsignedInteger('reserved_at')->nullable();
+            $table->unsignedInteger('available_at');
+            $table->unsignedInteger('created_at');
+        });
+
+        Schema::create('job_batches', function (Blueprint $table) {
+            $table->string('id')->primary();
+            $table->string('name');
+            $table->integer('total_jobs');
+            $table->integer('pending_jobs');
+            $table->integer('failed_jobs');
+            $table->longText('failed_job_ids');
+            $table->mediumText('options')->nullable();
+            $table->integer('cancelled_at')->nullable();
+            $table->integer('created_at');
+            $table->integer('finished_at')->nullable();
+        });
+
+        Schema::create('failed_jobs', function (Blueprint $table) {
+            $table->id();
+            $table->string('uuid')->unique();
+            $table->text('connection');
+            $table->text('queue');
+            $table->longText('payload');
+            $table->longText('exception');
+            $table->timestamp('failed_at')->useCurrent();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('jobs');
+        Schema::dropIfExists('job_batches');
+        Schema::dropIfExists('failed_jobs');
+    }
+};
+
+
+=== FILE: database/migrations/2026_11_28_074548_create_products_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->string('category');      // Категория (Обувь, Аксессуары)
+            $table->string('subcategory');   // Подкатегория (Кроссовки, Ботинки)
+            $table->string('manufacturer');  // Производство
+            $table->string('name');          // Наименование
+            $table->string('image')->nullable(); // Путь к изображению
+            $table->text('composition');     // Состав
+            $table->text('description');     // Описание
+            $table->decimal('price', 10, 2); // Цена в рублях
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('products');
+    }
+};
+
+
+=== FILE: database/migrations/2026_11_28_074549_create_product_variants_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('product_variants', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('product_id')->constrained()->cascadeOnDelete();
+            $table->string('size');          // Размер (например, 38, 41 или "Без размера" для аксессуаров)
+            $table->integer('stock')->default(0); // Доступное количество
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('product_variants');
+    }
+};
+
+
+=== FILE: database/migrations/2026_11_28_074550_create_orders_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->nullable()->constrained()->nullOnDelete();
+            $table->string('client_surname');
+            $table->string('client_name');
+            $table->string('client_patronymic')->nullable();
+            $table->decimal('total_price', 10, 2);
+            $table->string('status')->default('Новый');
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};
+
+
+=== FILE: database/migrations/2026_11_28_074551_create_order_items_table.php ===
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        Schema::create('order_items', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('order_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('product_variant_id')->constrained();
+            $table->integer('quantity');
+            $table->decimal('price_per_unit', 10, 2); // Цена на момент покупки
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        Schema::dropIfExists('order_items');
+    }
+};
+
+
+=== FILE: database/seeders/DatabaseSeeder.php ===
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\User;
+use Illuminate\Database\Console\Seeds\WithoutModelEvents;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    use WithoutModelEvents;
+
+    /**
+     * Seed the application's database.
+     */
+    public function run(): void
+    {
+        // User::factory(10)->create();
+
+        User::factory()->create([
+            'name' => 'Test User',
+            'email' => 'test@example.com',
+        ]);
+    }
+}
+
+
+=== FILE: database/seeders/ImportDataSeeder.php ===
+<?php
+
+namespace Database\Seeders;
+
+use Illuminate\Database\Seeder;
+use App\Models\Product;
+
+class ImportDataSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $products = [
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_KS_195217.png',
+                'name' => 'Кроссовки детские «Звёздочка» экокожа', 'manufacturer' => 'Малыш-Спорт',
+                'description' => 'Кроссовки детские «Звёздочка» экокожа. Производитель: ООО «Малыш-Спорт», г. Смоленск',
+                'composition' => 'Верх — экокожа (полиуретан на хлопковой основе), подкладка — хлопок 100%, подошва — ПВХ', 'price' => 2190,
+                'variants' => [['20', 20], ['21', 20], ['22', 20], ['23', 20], ['24', 20], ['25', 20]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_KS_195213.png',
+                'name' => 'Кроссовки детские «Гонщик» экокожа', 'manufacturer' => 'Топ-Топ',
+                'description' => 'Кроссовки детские «Гонщик» экокожа. Производитель: Фабрика «Топ-Топ», г. Киров',
+                'composition' => 'Верх — экокожа (микрофибра), подкладка — текстиль сетчатый (полиэстер), подошва — термопластичная резина (ТЭП)', 'price' => 2490,
+                'variants' => [['33', 2], ['34', 2]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_KS_195222.png',
+                'name' => 'Кроссовки детские «Радуга» экокожа перфорированная', 'manufacturer' => 'Лапушка',
+                'description' => 'Кроссовки детские «Радуга» экокожа перфорированная. Производитель: ИП Смирнова Л.В. (бренд «Лапушка»), г. Вологда',
+                'composition' => 'Верх — экокожа перфорированная, вставки — нейлон, стелька — ортопедическая с латексной подушкой, подошва — ЭВА', 'price' => 1990,
+                'variants' => [['19', 30], ['20', 30]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_KB_185501.png',
+                'name' => 'Сапожки детские «Снежинка» зимние на меху', 'manufacturer' => 'Тёплые ножки',
+                'description' => 'Сапожки детские «Снежинка» зимние на меху. Производитель: ООО «Тёплые ножки», г. Новосибирск',
+                'composition' => 'Верх — экокожа морозостойкая, утеплитель — искусственный мех (акрил 70%, полиэстер 30%), подкладка — флис, подошва — термоэластопласт (ТЭП)', 'price' => 3490,
+                'variants' => [['19', 15], ['20', 15]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_KB_164816.png',
+                'name' => 'Сапожки детские «Медвежонок» демисезонные непромокаемые', 'manufacturer' => 'Северята',
+                'description' => 'Сапожки детские «Медвежонок» демисезонные непромокаемые. Производитель: Компания «Северята», г. Архангельск',
+                'composition' => 'Верх — плащёвая ткань с водоотталкивающей пропиткой (полиэстер 100%), отделка — экокожа, подкладка — микрофибра, мембрана — AirTex, подошва — резина', 'price' => 3190,
+                'variants' => [['21', 5], ['22', 5], ['23', 5]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_KB_164811.png',
+                'name' => 'Сапожки детские «Принцесса» кожаные', 'manufacturer' => 'Весна',
+                'description' => 'Сапожки детские «Принцесса» кожаные. Производитель: Мастерская «Весна», г. Тула',
+                'composition' => 'Верх — натуральная кожа (КРС), подкладка — шерсть натуральная (70%), байка (30%), стелька — войлочная, подошва — полиуретан', 'price' => 4290,
+                'variants' => [['18', 4], ['19', 4], ['20', 4]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Босоножки', 'image' => 'IMG_KSd_195207.png',
+                'name' => 'Сандалии детские «Пчёлка» ортопедические летние', 'manufacturer' => 'Здоровый шаг',
+                'description' => 'Сандалии детские «Пчёлка» ортопедические летние. Производитель: ООО «Здоровый шаг», г. Воронеж',
+                'composition' => 'Верх — нубук натуральный, подкладка — кожа растительного дубления, стелька — анатомическая с супинатором (латекс + пробка), подошва — каучук', 'price' => 2790,
+                'variants' => [['21', 4], ['22', 4], ['23', 4], ['24', 4]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Босоножки', 'image' => 'IMG_KSd_185508.png',
+                'name' => 'Сандалии детские «Морячок» текстильные с фиксатором', 'manufacturer' => 'Карапуз',
+                'description' => 'Сандалии детские «Морячок» текстильные с фиксатором. Производитель: ИП Кузнецов А.Д. (бренд «Карапуз»), г. Краснодар',
+                'composition' => 'Верх — джинсовая ткань (хлопок 100%), окантовка — искусственная кожа, подкладка — хлопок, подошва — ЭВА лёгкая', 'price' => 1690,
+                'variants' => [['27', 7], ['28', 7], ['29', 7], ['30', 7]]
+            ],
+            [
+                'category' => 'Детская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_KSho_185512.png',
+                'name' => 'Туфли детские «Бантик» лаковые праздничные', 'manufacturer' => 'Маленький франт',
+                'description' => 'Туфли детские «Бантик» лаковые праздничные. Производитель: Дом обуви «Маленький франт», г. Москва',
+                'composition' => 'Верх — искусственная лаковая кожа (ПВХ), носок усиленный — термопластичный полиуретан, подкладка — кожа искусственная дышащая, стелька — анатомическая с амортизацией, подошва — полиуретан', 'price' => 2390,
+                'variants' => [['18', 7], ['19', 7], ['20', 7]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_WB_170905.png',
+                'name' => 'Сапоги зимние натуральная кожа', 'manufacturer' => 'Барбари',
+                'description' => 'Сапоги женские зимние, нескользящая, устойчивая подошва, натуральный мех. Производитель: Дом обуви «Барбари», г. Новороссийск',
+                'composition' => 'Верх — натуральная кожа, подкладка — евромех, натуральный мех, текстильный утеплитель, подошва — резина', 'price' => 25000,
+                'variants' => [['36', 12], ['37', 12]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_WB_170859.png',
+                'name' => 'Сапоги осенние натуральная кожа', 'manufacturer' => 'Барбари',
+                'description' => 'Сапоги женские демисезонные из высококачественной натуральной кожи. Производитель: Дом обуви «Барбари», г. Новороссийск',
+                'composition' => 'Верх — натуральная кожа, подкладка — текстильный утеплитель, стелька — текстиль, подошва — ТПР', 'price' => 15000,
+                'variants' => [['39', 2], ['40', 2]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Сапоги', 'image' => 'IMG_WB_170906.png',
+                'name' => 'Сапоги трубы демисезонные замшевые', 'manufacturer' => 'Твой комфорт',
+                'description' => 'Сапоги женские демисезонные замшевые. Производитель: ОАО «Твой комфорт», г. Ярославль',
+                'composition' => 'Верх — натуральная замша, утепленные, тракторная подошва, стелька — байка, подошва — резина', 'price' => 17000,
+                'variants' => [['37', 5], ['39', 5], ['40', 5]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Босоножки', 'image' => 'IMG_WSd_174332.png',
+                'name' => 'Босоножки «Песчаный берег» коричневые', 'manufacturer' => 'Стиль и комфорт',
+                'description' => 'Коричневая кожаная модель с открытым носком, боковой пряжкой и закрытым каблуком. Производитель: ИП «Стиль и комфорт», г. Санкт-Петербург',
+                'composition' => 'Верх — 100% козья кожа, подкладка — 100% кожа; подошва: 100% кожа', 'price' => 7500,
+                'variants' => [['36', 10], ['37', 10], ['38', 10], ['39', 10], ['40', 10]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Босоножки', 'image' => 'IMG_WSd_185156.png',
+                'name' => 'Женские босоножки «Черный кофе» со скульптурным каблуком', 'manufacturer' => 'Кожевенные традиции',
+                'description' => 'Открытый носок и ремешок со сборной пряжкой, низкий каблук и резиновая подошва гарантируют комфорт. Производитель: ЗАО «Кожевенные традиции», г. Вятка',
+                'composition' => 'Верх — кожа собственного производств, подкладка — кожа; подошва: резина', 'price' => 5600,
+                'variants' => [['35', 3]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Босоножки', 'image' => 'IMG_WSd_185551.png',
+                'name' => 'Босоножки женские «Летний бриз»', 'manufacturer' => 'Модный силуэт',
+                'description' => 'Босоножки женские кожаные белые, регулируемый ремешок, закрытый каблук и кожаная подошва. Производитель: ООО «Модный силуэт», г. Кострома',
+                'composition' => 'Верх — натуральная кожа, подкладка — натуральная кожа, подошва — кожа', 'price' => 7130,
+                'variants' => [['37', 23], ['39', 23], ['40', 23]]
+            ],
+            [
+                'category' => 'Женская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_WSho_174409.png',
+                'name' => 'Демисезонные туфли натуральная кожа', 'manufacturer' => 'Модный силуэт',
+                'description' => 'Комфортные лаконичные лодочки, классический дизайна с современными акцентами. Производитель: ООО «Модный силуэт», г. Кострома',
+                'composition' => 'Верх — натуральная овечья кожа, подкладка и стелька — натуральная овечья кожа, подошва — резина', 'price' => 12340,
+            'variants' => [['36', 25], ['37', 25], ['38', 25]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_WSho_185202.png',
+'name' => 'Туфли женские натуральная кожа с металлическими вставками', 'manufacturer' => 'Кожевенные традиции',
+'description' => 'Стильные туфли для весеннего и летнего сезона. Производитель: ЗАО «Кожевенные традиции», г. Вятка',
+'composition' => 'Верх — натуральная телячьей кожа, металлическая пряжка, подкладка и стелька— натуральная овечья кожа, подошва — резина', 'price' => 7757,
+'variants' => [['36', 4], ['38', 4], ['39', 4], ['40', 4]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_WSho_185545.png',
+'name' => 'Туфли классические лодочки натуральная кожа', 'manufacturer' => 'Стиль и комфорт',
+'description' => 'Модель из натуральной кожи, классический острый носок и изящная шпилька. Производитель: ИП «Стиль и комфорт», г. Санкт-Петербург',
+'composition' => 'Верх — натуральная кожа, подкладка и стелька — натуральная кожа, подошва — тунит', 'price' => 7550,
+'variants' => [['35', 9], ['38', 9]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_WS_174110.png',
+'name' => 'Кроссовки белые с оранжевым и красным', 'manufacturer' => 'Топ-Топ',
+'description' => 'Многослойный верх из кожи и текстиля. Производитель: Фабрика «Топ-Топ», г. Киров',
+'composition' => 'Верх — 70% кожа, 30% текстиль, подкладка — текстиль, подошва — резина', 'price' => 9450,
+'variants' => [['35', 2], ['36', 2]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_WS_185528.png',
+'name' => 'Кроссовки летние кожаные', 'manufacturer' => 'Топ-Топ',
+'description' => 'Уверенность на каждом шагу. Материал обеспечивает долговечность и комфорт при носке. Производитель: Фабрика «Топ-Топ», г. Киров',
+'composition' => 'Верх — 87% кожа, 11% текстиль, 2% синтетика; подкладка: 100% текстиль; подошва: резина, пластик', 'price' => 8565,
+'variants' => [['37', 5], ['37.5', 5], ['38', 5], ['38.5', 5]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_WS_185535.png',
+'name' => 'Кроссовки кожаные', 'manufacturer' => 'Стиль и комфорт',
+'description' => 'Кроссовки женские из натуральной кожи. Производитель: ИП «Стиль и комфорт», г. Санкт-Петербург',
+'composition' => 'Верх — натуральная кожа, подкладка — кожа, подошва — полиуретан', 'price' => 8765,
+'variants' => [['35', 16], ['36', 16], ['38', 16], ['39', 16]]
+],
+[
+'category' => 'Женская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_WS_185538.png',
+'name' => 'Кроссовки «Стиль и комфорт»', 'manufacturer' => 'Стиль и комфорт',
+'description' => 'Кроссовки женские из натуральной кожи и синтетических материалов, сетчатые вставки. Производитель: ИП «Стиль и комфорт», г. Санкт-Петербург',
+'composition' => 'Верх — 70% кожа, 20% полиамид, 10% полиуретан; подкладка — текстиль, подошва — ТПУ', 'price' => 7795,
+'variants' => [['35', 3], ['38', 3]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_MS_185531.png',
+'name' => 'Кроссовки для бега «Драйв»', 'manufacturer' => 'Азимут',
+'description' => 'Сочетание стиля, комфорта и современных технологий. Производитель: Фабрика «Азимут», г. Санкт-Петербург',
+'composition' => 'Верх — сетка, подкладка — текстиль, подошва — резина', 'price' => 6550,
+'variants' => [['41.5', 18], ['42', 18], ['42.5', 18], ['43', 18]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_MS_185532.png',
+'name' => 'Кроссовки «Азимут Бег»', 'manufacturer' => 'Азимут',
+'description' => 'Универсальный выбор для повседневного использования. Производитель: Фабрика «Азимут», г. Санкт-Петербург',
+'composition' => 'Верх — 6% кожа, 29% текстиль, 15% полимерные материалы; подкладка — 100% текстиль; подошва — полимерные материалы, резина', 'price' => 7890,
+'variants' => [['38', 50], ['38.5', 50], ['39', 50], ['39.5', 50], ['40', 50], ['41', 50]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Кроссовки', 'image' => 'IMG_MS_185533.png',
+'name' => 'Кроссовки', 'manufacturer' => 'Топ-Топ',
+'description' => 'Кроссовки для мужчин, идеальное сочетание стиля и комфорта. Производитель: Фабрика «Топ-Топ», г. Киров',
+'composition' => 'Верх — 56% кожа, 29% текстиль, 15% полимерные материалы; подкладка — 100% текстиль; подошва — полимерные материалы, резина', 'price' => 9567,
+'variants' => [['41', 3], ['42', 3], ['44', 3]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_MSho_190514.png',
+'name' => 'Черные туфли в классическом стиле — база для деловых образов', 'manufacturer' => 'Барбари',
+'description' => 'Модель выполнена из натуральной кожи, на резиновой подошве. Производитель: Дом обуви «Барбари», г. Новороссийск',
+'composition' => 'Верх — натуральная кожа, подкладка — текстиль, стелька — натуральная кожа, подошва — резина', 'price' => 24569,
+'variants' => [['40', 23], ['41', 23], ['43', 23]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_MSho_190518.png',
+'name' => 'Туфли мужские светлые классика демисезонные', 'manufacturer' => 'Берестов',
+'description' => 'Туфли на низком каблуке кожаные',
+'composition' => 'Верх — натуральная кожа, подкладка — текстиль, стелька — натуральная кожа, подошва — ТЭП', 'price' => 10155,
+'variants' => [['42', 15], ['43', 15], ['44', 15]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Туфли', 'image' => 'IMG_MSho_191612.png',
+'name' => 'Туфли из натуральной кожи', 'manufacturer' => 'Берестов',
+'description' => 'Модель выполнена из натуральной кожи, на резиновой подошве, поддеживает классический и деловой стиль образов. Производитель: Дом обуви «Берестов», г. Москва',
+'composition' => 'Верх — натуральная кожа, подкладка — натуральная кожа, стелька — натуральная кожа, подошва — резина', 'price' => 25625,
+'variants' => [['44', 3]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Ботинки', 'image' => 'IMG_MB_174349.png',
+'name' => 'Ботинки мужские демисезонные', 'manufacturer' => 'Барбари',
+'description' => 'Ботинки из натуральной кожи темно-коричневого и черного цвета на шнурках. Производитель: Дом обуви «Берестов», г. Москва',
+'composition' => 'Верх — натуральная кожа, подкладка — текстиль, подошва — искусственный материал', 'price' => 21500,
+'variants' => [['41', 1], ['42', 1]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Ботинки', 'image' => 'IMG_MB_191200.png',
+'name' => 'Ботинки черные из натуральной кожи', 'manufacturer' => 'Кожевенные традиции',
+'description' => 'Ботинки представляют баланс традиций и современности. Выполнены из натуральной кожи насыщенного черного цвета. Производитель: ЗАО «Кожевенные традиции», г. Вятка',
+'composition' => 'Верх — натуральная кожа, подкладка — ворсин, стелька — ворсин, подошва — тунит', 'price' => 14567,
+'variants' => [['42', 20], ['43', 20]]
+],
+[
+'category' => 'Мужская обувь', 'subcategory' => 'Ботинки', 'image' => 'IMG_MB_191205.png',
+'name' => 'Ботинки зимние классические', 'manufacturer' => 'Барбари',
+'description' => 'Выбор на каждый день — натуральная кожа, натуральный мех. Производитель: Дом обуви «Барбари», г. Новороссийск',
+'composition' => 'Верх — натуральная кожа, подкладка — натуральный мех, стелька — натуральный мех, подошва — ТЭП', 'price' => 15670,
+'variants' => [['41', 30], ['42', 30]]
+],
+];
+foreach ($products as $item) {
+$variants = $item['variants'];
+unset($item['variants']);
+$item['image'] = 'products/' . $item['image'];
+$product = Product::create($item);
+foreach ($variants as [$size, $stock]) {
+$product->variants()->create([
+'size'  => $size,
+'stock' => $stock,
+]);
+}
+}
+}
+}
+
+=== FILE: database/seeders/UserSeeder.php ===
+<?php
+
+namespace Database\Seeders;
+
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\Hash;
+use App\Models\User;
+
+class UserSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $users = [
+            ['Иванов', 'Иван', 'Сергеевич', 'isivanov', 'Администратор'],
+            ['Петров', 'Пётр', 'Алексеевич', 'papetrov', 'Менеджер'],
+            ['Сидорова', 'Анна', 'Дмитриевна', 'asidorova', 'Авторизованный пользователь'],
+            ['Кузнецова', 'Екатерина', 'Андреевна', 'ekuznetsova', 'Менеджер'],
+            ['Смирнов', 'Дмитрий', 'Владимирович', 'dsmirnov', 'Авторизованный пользователь'],
+            ['Попов', 'Алексей', 'Николаевич', 'apopov', 'Администратор'],
+            ['Васильева', 'Ольга', 'Игоревна', 'ovasileva', 'Авторизованный пользователь'],
+            ['Соколов', 'Павел', 'Викторович', 'psokolov', 'Менеджер'],
+            ['Михайлова', 'Татьяна', 'Юрьевна', 'tmikhailova', 'Авторизованный пользователь'],
+            ['Новикова', 'Наталья', 'Сергеевна', 'nnovikova', 'Менеджер'],
+            ['Фёдоров', 'Андрей', 'Максимович', 'afedorov', 'Администратор'],
+            ['Морозов', 'Сергей', 'Павлович', 'smorozov', 'Авторизованный пользователь'],
+            ['Волкова', 'Юлия', 'Александровна', 'jvolkova', 'Менеджер'],
+            ['Алексеев', 'Артём', 'Евгеньевич', 'aalekseev', 'Авторизованный пользователь'],
+            ['Лебедева', 'Ирина', 'Владимировна', 'ilebedeva', 'Авторизованный пользователь'],
+            ['Егоров', 'Никита', 'Денисович', 'negorov', 'Менеджер'],
+            ['Павлова', 'Елена', 'Петровна', 'epavlova', 'Авторизованный пользователь'],
+            ['Козлов', 'Роман', 'Олегович', 'rkozlov', 'Администратор'],
+            ['Степанова', 'Виктория', 'Романовна', 'vstepanova', 'Менеджер'],
+            ['Николаев', 'Владимир', 'Иванович', 'vnikolaev', 'Авторизованный пользователь'],
+        ];
+
+        $roleMap = [
+            'Администратор'             => 'admin',
+            'Менеджер'                  => 'manager',
+            'Авторизованный пользователь' => 'user',
+        ];
+
+        $defaultPassword = Hash::make('1234'); // Единый пароль для входа (можно изменить при желании)
+
+        foreach ($users as [$surname, $name, $patronymic, $login, $ruRole]) {
+            User::updateOrCreate(
+                ['login' => $login], // Не создаст дубликатов при повторном запуске
+                [
+                    'surname'    => $surname,
+                    'name'       => $name,
+                    'patronymic' => $patronymic,
+                    'password'   => $defaultPassword,
+                    'role'       => $roleMap[$ruRole] ?? 'user',
+                ]
+            );
+        }
+    }
+}
+
+
+=== FILE: resources/views/layouts/app.blade.php ===
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="{{ asset('icon.png') }}" type="image/png">
+    <title>@yield('title', 'Чудо Обувь')</title>
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body>
+
+    <header class="header">
+        <div class="header-left">
+            <div style="display: flex; gap: 8px;">
+                <a href="{{ url('/') }}">
+                    <img src="{{ asset('icon.png') }}" alt="Логотип" class="app-logo">
+                </a>
+                <b style="margin: auto;">Чудо Обувь</b>
+            </div>
+        </div>
+
+        <h1 class="page-title">@yield('header-title', 'Главная страница')</h1>
+
+        <nav class="header-nav">
+            @auth
+            <a href="{{ route('home') }}" class="btn-primary">Каталог</a>
+            <a href="{{ route('cart.index') }}" class="btn-primary">Корзина ({{ count(session('cart', [])) }})</a>
+
+            <!-- Кнопка только для Менеджера и Администратора -->
+            @if(in_array(mb_strtolower(trim((string) auth()->user()->role)), ['manager', 'admin', 'менеджер', 'администратор']))
+                <a href="{{ route('admin.orders') }}" class="btn-primary">Управление заказами</a>
+            @endif
+
+            <a href="{{ route('profile') }}" class="btn-primary">Профиль</a>
+
+            <form action="{{ route('logout') }}" method="POST" style="display: inline;">
+                @csrf
+                <button type="submit" class="btn-primary" style="height: 45px;">Выйти</button>
+            </form>
+            @else
+                <a href="{{ url('/login') }}" class="btn-primary">Войти</a>
+                <a href="{{ url('/register') }}" class="btn-primary">Регистрация</a>
+            @endauth
+        </nav>
+
+    </header>
+
+    <main class="container">
+        @yield('content')
+    </main>
+
+</body>
+</html>
+
+
+=== FILE: resources/views/products/index.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Чудо Обувь — Каталог')
+@section('header-title', 'Каталог товаров')
+
+@section('content')
+
+    @if(session('success'))
+        <div class="secondary-block" style="margin-bottom: 15px;">{{ session('success') }}</div>
+    @endif
+    @if(session('error'))
+        <div style="background: #ff8080; padding: 10px; margin-bottom: 15px;">{{ session('error') }}</div>
+    @endif
+    
+    <!-- 1. Поиск и фильтрация доступны ТОЛЬКО авторизованным пользователям -->
+    @auth
+        <form method="GET" action="{{ route('home') }}" class="secondary-block" style="display: flex; flex-direction: column; gap: 12px;">
+            
+            <!-- Верхний ряд: категории, подкатегории, производители, сортировка и сброс -->
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+                <select style="height: 40px; padding: 0 10px;" name="category">
+                    <option value="">Все категории</option>
+                    @foreach(\App\Models\Product::distinct()->pluck('category') as $category)
+                        <option value="{{ $category }}" {{ request('category') == $category ? 'selected' : '' }}>
+                            {{ $category }}
+                        </option>
+                    @endforeach
+                </select>
+
+                <select style="height: 40px; padding: 0 10px;" name="subcategory">
+                    <option value="">Все подкатегории</option>
+                    @foreach(\App\Models\Product::distinct()->pluck('subcategory') as $subcategory)
+                        <option value="{{ $subcategory }}" {{ request('subcategory') == $subcategory ? 'selected' : '' }}>
+                            {{ $subcategory }}
+                        </option>
+                    @endforeach
+                </select>
+            
+                <select style="height: 40px; padding: 0 10px;" name="manufacturer">
+                    <option value="">Все производители</option>
+                    @foreach(\App\Models\Product::distinct()->pluck('manufacturer') as $manufacturer)
+                        <option value="{{ $manufacturer }}" {{ request('manufacturer') == $manufacturer ? 'selected' : '' }}>
+                            {{ $manufacturer }}
+                        </option>
+                    @endforeach
+                </select>
+
+                <select style="height: 40px; padding: 0 10px;" name="sort">
+                    <option value="">Без сортировки</option>
+                    <option value="price_asc" {{ request('sort') == 'price_asc' ? 'selected' : '' }}>Сначала дешевые</option>
+                    <option value="price_desc" {{ request('sort') == 'price_desc' ? 'selected' : '' }}>Сначала дорогие</option>
+                </select>
+
+                <a class="btn-primary" href="{{ route('home') }}" style="height: 40px; display: inline-flex; align-items: center;">Сбросить</a>
+            </div>
+
+            <!-- Нижний ряд: поисковая строка на всю ширину и кнопка "Найти" в конце -->
+            <div style="display: flex; gap: 10px; width: 100%;">
+                <input type="text" name="search" value="{{ request('search') }}" placeholder="Поиск по названию или описанию..." 
+                       style="flex: 1; height: 42px; padding: 0 12px;">
+                <button type="submit" class="btn-primary" style="height: 42px; padding: 0 24px;">Найти</button>
+            </div>
+
+        </form>
+    @endauth
+
+    <!-- 2. Список товаров -->
+    <div class="product-list">
+        @forelse($products as $product)
+            <!-- Подсветка #ff8080, если суммарный остаток по всем размерам <= 3 -->
+            <div class="product-card {{ $product->total_stock <= 3 ? 'low-stock' : '' }}" 
+                style="display: flex; flex-direction: column; justify-content: space-between;">
+    
+                <!-- Верхняя часть карточки (вся информация о товаре по ТЗ) -->
+                <div>
+                    <img src="{{ $product->image ? asset('storage/' . $product->image) : asset('images/picture.png') }}" 
+                         alt="{{ $product->name }}" 
+                         style="max-width: 100%; height: 180px; object-fit: contain;">
+                
+                    <h3>{{ $product->name }}</h3>
+                    <p><strong>Категория:</strong> {{ $product->category }} ({{ $product->subcategory }})</p>
+                    <p><strong>Производитель:</strong> {{ $product->manufacturer }}</p>
+                    <p><strong>Состав:</strong> {{ $product->composition }}</p>
+                    <p><strong>Описание:</strong> {{ $product->description }}</p>
+                    <p><strong>Цена:</strong> {{ $product->price }} ₽</p>
+                    <p><strong>Всего в наличии:</strong> {{ $product->total_stock }} шт.</p>
+                
+                    <!-- Доступные размеры -->
+                    <div style="margin-bottom: 12px;">
+                        <strong>Размеры:</strong>
+                        @foreach($product->variants as $variant)
+                            @if($variant->stock > 0)
+                                <span>{{ $variant->size }} ({{ $variant->stock }} шт.)</span>
+                            @endif
+                        @endforeach
+                    </div>
+                </div>
+
+                <!-- Нижняя часть карточки (всегда прижата к низу) -->
+                @auth
+                    @if($product->total_stock > 0)
+                        <form action="{{ route('cart.add') }}" method="POST" style="margin-top: auto; padding-top: 10px;">
+                            @csrf
+                            <select name="variant_id" required style="height: 36px;">
+                                @foreach($product->variants as $variant)
+                                    @if($variant->stock > 0)
+                                        <option value="{{ $variant->id }}">
+                                            Размер {{ $variant->size }} ({{ $variant->stock }} шт.)
+                                        </option>
+                                    @endif
+                                @endforeach
+                            </select>
+                        
+                            <button type="submit" class="btn-primary">В корзину</button>
+                        </form>
+                    @else
+                        <p style="color: gray; margin-top: auto; padding-top: 10px;">Нет в наличии</p>
+                    @endif
+                @endauth
+            </div>
+
+        @empty
+            <p>Товаров в каталоге пока нет.</p>
+        @endforelse
+    </div>
+
+    <script>
+        document.addEventListener("DOMContentLoaded", function() {
+            const scrollPos = sessionStorage.getItem("catalogScrollPos");
+            if (scrollPos !== null) {
+                window.scrollTo(0, parseInt(scrollPos));
+                sessionStorage.removeItem("catalogScrollPos");
+            }
+
+            document.querySelectorAll('form[action$="/cart/add"]').forEach(form => {
+                form.addEventListener("submit", function() {
+                    sessionStorage.setItem("catalogScrollPos", window.scrollY);
+                });
+            });
+        });
+    </script>
+@endsection
+
+
+=== FILE: resources/views/auth/login.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Вход в систему — Чудо Обувь')
+@section('header-title', 'Авторизация')
+
+@section('content')
+    <div style="max-width: 400px; margin: 40px auto;" class="secondary-block">
+        
+        <!-- Вывод ошибок, если данные неверные -->
+        @if($errors->any())
+            <div style="background-color: #ff8080; padding: 10px; border-radius: 5px; margin-bottom: 15px;">
+                {{ $errors->first() }}
+            </div>
+        @endif
+
+        <form method="POST" action="{{ url('/login') }}">
+            @csrf
+
+            <div style="margin-bottom: 15px;">
+                <label for="login">Логин, телефон или Email:</label><br>
+                <input type="text" id="login" name="login" value="{{ old('login') }}" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <div style="margin-bottom: 20px;">
+                <label for="password">Пароль:</label><br>
+                <input type="password" id="password" name="password" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <button type="submit" class="btn-primary" style="width: 100%;">Войти</button>
+
+            <p style="margin-top: 15px; text-align: center;">
+                <a href="{{ route('password.request') }}">Забыли пароль?</a>
+            </p>
+        </form>
+    </div>
+@endsection
+
+
+=== FILE: resources/views/auth/register-step1.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Регистрация — Чудо Обувь')
+@section('header-title', 'Регистрация нового пользователя')
+
+@section('content')
+    <div style="max-width: 450px; margin: 30px auto;" class="secondary-block">
+
+        @if($errors->any())
+            <div style="background-color: #ff8080; padding: 10px; border-radius: 5px; margin-bottom: 15px;">
+                <ul style="margin-left: 20px;">
+                    @foreach($errors->all() as $error)
+                        <li>{{ $error }}</li>
+                    @endforeach
+                </ul>
+            </div>
+        @endif
+        <p style="text-align: center;">Вход через:</p>
+        <form method="POST" action="{{ url('/register') }}">
+            @csrf
+            <div style="margin-bottom: 12px;">
+                <label>Логин *:</label><br>
+                <input type="text" name="login" value="{{ old('login') }}" required style="width: 100%; padding: 8px;">
+            </div>
+            <div style="margin-bottom: 12px;">
+                <label>Телефон:</label><br>
+                <input type="text" name="phone" value="{{ old('phone') }}" placeholder="+7..." style="width: 100%; padding: 8px;">
+            </div>
+            <div style="margin-bottom: 12px;">
+                <label>Email:</label><br>
+                <input type="email" name="email" value="{{ old('email') }}" style="width: 100%; padding: 8px;">
+            </div>
+
+            <button type="submit" class="btn-primary" style="width: 100%;">Далее</button>
+        </form>
+
+        <p style="margin-top: 15px; text-align: center;">
+            Уже есть аккаунт? <a href="{{ url('/login') }}">Войти</a>
+        </p>
+    </div>
+@endsection
+
+
+=== FILE: resources/views/auth/register-step2.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Регистрация — Чудо Обувь')
+@section('header-title', 'Регистрация нового пользователя')
+
+@section('content')
+    <div style="max-width: 450px; margin: 30px auto;" class="secondary-block">
+
+        @if($errors->any())
+            <div style="background-color: #ff8080; padding: 10px; border-radius: 5px; margin-bottom: 15px;">
+                <ul style="margin-left: 20px;">
+                    @foreach($errors->all() as $error)
+                        <li>{{ $error }}</li>
+                    @endforeach
+                </ul>
+            </div>
+        @endif
+       
+        <form method="POST" action="{{ route('register.step2.post') }}">
+            @csrf            <div style="margin-bottom: 12px;">
+                <label>Фамилия *:</label><br>
+                <input type="text" name="surname" value="{{ old('surname') }}" required style="width: 100%; padding: 8px;">
+            </div>            <div style="margin-bottom: 12px;">
+                <label>Имя *:</label><br>
+                <input type="text" name="name" value="{{ old('name') }}" required style="width: 100%; padding: 8px;">
+            </div>            <div style="margin-bottom: 12px;">
+                <label>Отчество:</label><br>
+                <input type="text" name="patronymic" value="{{ old('patronymic') }}" style="width: 100%; padding: 8px;">
+            </div>            <div style="margin-bottom: 12px;">
+                <label>Пароль *:</label><br>
+                <input type="password" name="password" required style="width: 100%; padding: 8px;">
+            </div>            <div style="margin-bottom: 20px;">
+                <label>Подтвердите пароль *:</label><br>
+                <input type="password" name="password_confirmation" required style="width: 100%; padding: 8px;">
+            </div>            <button type="submit" class="btn-primary" style="width: 100%;">Зарегистрироваться</button>
+        </form>
+
+        <p style="margin-top: 15px; text-align: center;">
+            Уже есть аккаунт? <a href="{{ url('/login') }}">Войти</a>
+        </p>
+    </div>
+@endsection
+
+
+=== FILE: resources/views/auth/forgot-password.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Восстановление пароля — Чудо Обувь')
+@section('header-title', 'Восстановление пароля')
+
+@section('content')
+    <div style="max-width: 450px; margin: 30px auto;" class="secondary-block">
+
+        @if($errors->any())
+            <div style="background-color: #ff8080; padding: 10px; border-radius: 5px; margin-bottom: 15px;">
+                <ul style="margin-left: 20px;">
+                    @foreach($errors->all() as $error)
+                        <li>{{ $error }}</li>
+                    @endforeach
+                </ul>
+            </div>
+        @endif
+
+        <form method="POST" action="{{ route('password.update.guest') }}">
+            @csrf
+
+            <div style="margin-bottom: 12px;">
+                <label>Логин, телефон или Email *:</label><br>
+                <input type="text" name="login" value="{{ old('login') }}" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <div style="margin-bottom: 12px;">
+                <label>Ваша фамилия (для подтверждения) *:</label><br>
+                <input type="text" name="surname" value="{{ old('surname') }}" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <div style="margin-bottom: 12px;">
+                <label>Ваше имя (для подтверждения) *:</label><br>
+                <input type="text" name="name" value="{{ old('name') }}" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <div style="margin-bottom: 12px;">
+                <label>Новый пароль *:</label><br>
+                <input type="password" name="password" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <div style="margin-bottom: 20px;">
+                <label>Повторите новый пароль *:</label><br>
+                <input type="password" name="password_confirmation" required style="width: 100%; padding: 8px;">
+            </div>
+
+            <button type="submit" class="btn-primary" style="width: 100%;">Сбросить пароль</button>
+        </form>
+
+        <p style="margin-top: 15px; text-align: center;">
+            Вспомнили пароль? <a href="{{ route('login') }}">Войти</a>
+        </p>
+    </div>
+@endsection
+
+
+=== FILE: resources/views/profile/index.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Личный кабинет — Чудо Обувь')
+@section('header-title', 'Личный кабинет')
+
+@section('content')
+<div style="max-width: 900px; margin: 20px auto; padding: 0 15px;">
+
+    <!-- Уведомления об успехе или ошибках -->
+    @if(session('success'))
+        <div style="background-color: #D2F6E7; border: 1px solid #70B2AF; padding: 12px; border-radius: 5px; margin-bottom: 20px;">
+            {{ session('success') }}
+        </div>
+    @endif
+
+    @if(session('error'))
+        <div style="background-color: #ff8080; padding: 12px; border-radius: 5px; margin-bottom: 20px;">
+            {{ session('error') }}
+        </div>
+    @endif
+
+    @if($errors->any())
+        <div style="background-color: #ff8080; padding: 12px; border-radius: 5px; margin-bottom: 20px;">
+            <ul style="margin-left: 20px;">
+                @foreach($errors->all() as $error)
+                    <li>{{ $error }}</li>
+                @endforeach
+            </ul>
+        </div>
+    @endif
+
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px;">
+        
+        <!-- Блок 1: Редактирование данных -->
+        <div class="secondary-block" style="display: flex; flex-direction: column;">
+            <h2>Мои данные (Логин: {{ $user->login }})</h2>
+            <form method="POST" action="{{ route('profile.update') }}" style="margin-top: 15px; flex: 1; display: flex; flex-direction: column;">
+                @csrf
+                @method('PUT')
+
+                <div style="margin-bottom: 10px;">
+                    <label>Фамилия *:</label><br>
+                    <input type="text" name="surname" value="{{ old('surname', $user->surname) }}" required style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 10px;">
+                    <label>Имя *:</label><br>
+                    <input type="text" name="name" value="{{ old('name', $user->name) }}" required style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 10px;">
+                    <label>Отчество:</label><br>
+                    <input type="text" name="patronymic" value="{{ old('patronymic', $user->patronymic) }}" style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 10px;">
+                    <label>Email:</label><br>
+                    <input type="email" name="email" value="{{ old('email', $user->email) }}" style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 15px;">
+                    <label>Телефон:</label><br>
+                    <input type="text" name="phone" value="{{ old('phone', $user->phone) }}" style="width: 100%; padding: 8px;">
+                </div>
+
+                <button type="submit" class="btn-primary" style="margin-top: auto; align-self: flex-start;">Сохранить данные</button>
+            </form>
+        </div>
+
+        <!-- Блок 2: Смена пароля -->
+        <div class="secondary-block" style="display: flex; flex-direction: column;">
+            <h2>Изменение пароля</h2>
+            <form method="POST" action="{{ route('profile.password') }}" style="margin-top: 15px; flex: 1; display: flex; flex-direction: column;">
+                @csrf
+                @method('PUT')
+
+                <div style="margin-bottom: 10px;">
+                    <label>Текущий пароль *:</label><br>
+                    <input type="password" name="current_password" required style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 10px;">
+                    <label>Новый пароль *:</label><br>
+                    <input type="password" name="password" required style="width: 100%; padding: 8px;">
+                </div>
+
+                <div style="margin-bottom: 15px;">
+                    <label>Повторите новый пароль *:</label><br>
+                    <input type="password" name="password_confirmation" required style="width: 100%; padding: 8px;">
+                </div>
+
+                <button type="submit" class="btn-primary" style="margin-top: auto; align-self: flex-start;">Изменить пароль</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Блок 3: История заказов -->
+    <div class="secondary-block" style="margin-top: 20px;">
+        <h2>История моих заказов</h2>
+        @forelse($orders as $order)
+            <div style="background: #FFFFFF; padding: 15px; border-radius: 5px; margin-top: 10px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                    <div>
+                        <strong>Заказ №{{ $order->id }}</strong> от {{ $order->created_at->format('d.m.Y H:i') }} — 
+                        Статус: <strong>{{ $order->status }}</strong> | Итого: <strong>{{ $order->total_price }} ₽</strong>
+                    </div>
+
+                    @if($order->status === 'Новый')
+                        <form action="{{ route('orders.cancel', $order) }}" method="POST" style="margin: 0;" onsubmit="return confirm('Вы уверены, что хотите отменить заказ №{{ $order->id }}?');">
+                            @csrf
+                            @method('PATCH')
+                            <button type="submit" class="btn-primary" style="background: #70B2AF; height: 35px; border: none; padding: 6px 12px;">
+                                Отменить заказ
+                            </button>
+                        </form>
+                    @elseif($order->status === 'Отменен')
+                        <span style="background: #ff8080; color: #FFFFFF; padding: 6px 12px; border-radius: 4px; font-weight: bold;">Заказ отменён</span>
+                    @endif
+                </div>
+                
+                <ul style="margin-top: 10px; list-style: none; padding-left: 0;">
+                    @foreach($order->items as $item)
+                        @php
+                            $product = $item->variant->product ?? null;
+                        @endphp
+                        <li style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid #eeeeee;">
+                            <img src="{{ !empty($product?->image) ? asset('storage/' . $product->image) : asset('images/picture.png') }}"
+                                 alt="{{ $product->name ?? 'Товар' }}"
+                                 style="width: 50px; height: 50px; object-fit: contain;">
+                            <div>
+                                <strong>{{ $product->name ?? 'Товар' }}</strong> 
+                                (Размер: {{ $item->variant->size ?? '-' }}) — 
+                                {{ $item->quantity }} шт. × {{ $item->price_per_unit }} ₽
+                            </div>
+                        </li>
+                    @endforeach
+                </ul>
+            </div>
+        @empty
+            <p style="margin-top: 10px;">У вас пока нет оформленных заказов.</p>
+        @endforelse
+    </div>
+
+</div>
+@endsection
+
+
+=== FILE: resources/views/cart/index.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Чудо Обувь — Корзина')
+@section('header-title', 'Корзина')
+
+@section('content')
+    @if(session('success'))
+        <div class="secondary-block" style="margin-bottom: 15px;">{{ session('success') }}</div>
+    @endif
+    @if(session('error'))
+        <div style="background: #ff8080; padding: 10px; margin-bottom: 15px;">{{ session('error') }}</div>
+    @endif
+
+    @if(count($cart) > 0)
+        <table border="1" cellpadding="10" cellspacing="0" style="width: 100%; border-collapse: collapse;">
+            <thead>
+                <tr style="height: 45px; background: #70B2AF; color: #FFFFFF">
+                    <th style="text-align: center;">Товар</th>
+                    <th style="text-align: center;">Размер</th>
+                    <th style="text-align: center;">Цена</th>
+                    <th style="text-align: center;">Количество</th>
+                    <th style="text-align: center;">Сумма</th>
+                    <th style="text-align: center;">Действие</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach($cart as $id => $item)
+                    <tr>
+                        <td>
+                            <div style="display: flex; align-items: center; gap: 12px;">
+                                <img src="{{ !empty($item['image']) ? asset('storage/' . $item['image']) : asset('images/picture.png') }}"
+                                     alt="{{ $item['name'] }}"
+                                     style="width: 60px; height: 60px; object-fit: contain;">
+                                <span>{{ $item['name'] }} ({{ $item['manufacturer'] }})</span>
+                            </div>
+                        </td>
+                        <td style="text-align: center;">{{ $item['size'] }}</td>
+                        <td style="text-align: center;">{{ $item['price'] }} ₽</td>
+                        <td style="text-align: center;">
+                            <div style="display: inline-flex; align-items: center; justify-content: center; gap: 8px;">
+                                <!-- Кнопка уменьшения "<" -->
+                                <form action="{{ route('cart.update', $id) }}" method="POST" style="margin: 0;">
+                                    @csrf
+                                    @method('PATCH')
+                                    <input type="hidden" name="quantity" value="{{ $item['quantity'] - 1 }}">
+                                    <button type="submit" class="btn-primary" style="padding: 4px 10px;">&lt;</button>
+                                </form>
+
+                                <!-- Текущее количество -->
+                                <span style="min-width: 24px; text-align: center; font-weight: bold;">
+                                    {{ $item['quantity'] }}
+                                </span>
+
+                                <!-- Кнопка увеличения ">" -->
+                                <form action="{{ route('cart.update', $id) }}" method="POST" style="margin: 0;">
+                                    @csrf
+                                    @method('PATCH')
+                                    <input type="hidden" name="quantity" value="{{ $item['quantity'] + 1 }}">
+                                    <button type="submit" class="btn-primary" style="padding: 4px 10px;" 
+                                            {{ $item['quantity'] >= $item['stock'] ? 'disabled' : '' }}>
+                                        &gt;
+                                    </button>
+                                </form>
+                            </div>
+                        </td>
+                        <td style="text-align: center;">{{ $item['price'] * $item['quantity'] }} ₽</td>
+                        <td style="text-align: center;">
+                            <form action="{{ route('cart.remove', $id) }}" method="POST" style="margin: 0;">
+                                @csrf
+                                @method('DELETE')
+                                <button type="submit" title="Удалить" style="background: #ff8080; border: none; padding: 6px 8px; border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;">
+                                    <svg xmlns="http://w3.org" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                        <polyline points="3 6 5 6 21 6"></polyline>
+                                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                                        <line x1="10" y1="11" x2="10" y2="17"></line>
+                                        <line x1="14" y1="11" x2="14" y2="17"></line>
+                                    </svg>
+                                </button>
+                            </form>
+                        </td>
+                    </tr>
+                @endforeach
+            </tbody>
+        </table>
+
+        <h3 style="margin-top: 20px; margin-bottom: 15px;">Итого: {{ $total }} ₽</h3>
+
+        <div style="display: flex; align-items: center; gap: 15px; margin-top: 15px;">
+            <form action="{{ route('orders.store') }}" method="POST" style="margin: 0;">
+                @csrf
+                <button type="submit" class="btn-primary" style="height: 45px;">Оформить заказ</button>
+            </form>
+        
+            <a href="{{ route('home') }}" class="btn-primary">Продолжить покупки</a>
+        
+            <form action="{{ route('cart.clear') }}" method="POST" style="margin: 0;" onsubmit="return confirm('Очистить всю корзину?');">
+                @csrf
+                @method('DELETE')
+                <button type="submit" class="btn-primary" style="background: #ff8080; height: 45px; border: none;">
+                    Очистить корзину
+                </button>
+            </form>
+        </div>
+
+    @else
+        <p style="margin-top: 16px; margin-bottom: 16px;">Ваша корзина пуста.</p>
+        <a href="{{ route('home') }}" class="btn-primary">Перейти в каталог</a>
+    @endif
+@endsection
+
+
+=== FILE: resources/views/admin/orders/index.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Управление заказами — Чудо Обувь')
+@section('header-title', 'Управление заказами')
+
+@section('content')
+    @if(session('success'))
+        <div class="secondary-block" style="margin-bottom: 15px;">{{ session('success') }}</div>
+    @endif
+
+    <div style="margin-bottom: 15px;">
+        <a href="{{ route('admin.orders.create') }}" class="btn-primary">+ Добавить новый заказ</a>
+    </div>
+
+    <table border="1" cellpadding="10" cellspacing="0" style="width: 100%; border-collapse: collapse;">
+        <thead>
+            <tr>
+                <th>№</th>
+                <th>Дата заказа</th>
+                <th>ФИО клиента</th>
+                <th>Сумма</th>
+                <th>Статус</th>
+                <th>Действия</th>
+            </tr>
+        </thead>
+        <tbody>
+            @forelse($orders as $order)
+                <tr>
+                    <td style="text-align: center;">{{ $order->id }}</td>
+                    <td style="text-align: center;">{{ $order->created_at->format('d.m.Y H:i') }}</td>
+                    <td>{{ $order->client_surname }} {{ $order->client_name }} {{ $order->client_patronymic }}</td>
+                    <td style="text-align: center;">{{ $order->total_price }} ₽</td>
+                    <td style="text-align: center;"><strong>{{ $order->status }}</strong></td>
+                    <td style="text-align: center; display: flex; justify-content: center; gap: 8px;">
+                        <a href="{{ route('admin.orders.show', $order) }}" class="btn-primary">Состав</a>
+
+                        <!-- Редактирование доступно ТОЛЬКО Администратору -->
+                        @if(auth()->user()->role === 'admin')
+                            <a href="{{ route('admin.orders.edit', $order) }}" class="btn-primary">Изменить</a>
+                        @endif
+
+                        <form action="{{ route('admin.orders.destroy', $order) }}" method="POST" style="margin: 0;" onsubmit="return confirm('Удалить заказ №{{ $order->id }}?');">
+                            @csrf
+                            @method('DELETE')
+                            <button type="submit" class="btn-primary" style="background: #ff8080; height: 45px; border: none;">Удалить</button>
+                        </form>
+                    </td>
+                </tr>
+            @empty
+                <tr><td colspan="6" style="text-align: center;">Заказов пока нет.</td></tr>
+            @endforelse
+        </tbody>
+    </table>
+@endsection
+
+
+=== FILE: resources/views/admin/orders/show.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Состав заказа №' . $order->id)
+@section('header-title', 'Состав заказа №' . $order->id)
+
+@section('content')
+    <div class="secondary-block" style="margin-bottom: 15px;">
+        <p><strong>Дата заказа:</strong> {{ $order->created_at->format('d.m.Y H:i') }}</p>
+        <p><strong>Клиент:</strong> {{ $order->client_surname }} {{ $order->client_name }} {{ $order->client_patronymic }}</p>
+        <p><strong>Статус:</strong> {{ $order->status }}</p>
+        <p><strong>Итоговая сумма:</strong> {{ $order->total_price }} ₽</p>
+    </div>
+
+    <table border="1" cellpadding="10" cellspacing="0" style="width: 100%; border-collapse: collapse;">
+        <thead>
+            <tr>
+                <th>Модель обуви</th>
+                <th>Размер</th>
+                <th>Цена за единицу</th>
+                <th>Количество</th>
+                <th>Сумма</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach($order->items as $item)
+                <tr>
+                    <td>{{ $item->variant->product->name ?? 'Товар удалён' }}</td>
+                    <td style="text-align: center;">{{ $item->variant->size ?? '-' }}</td>
+                    <td style="text-align: center;">{{ $item->price_per_unit }} ₽</td>
+                    <td style="text-align: center;">{{ $item->quantity }} шт.</td>
+                    <td style="text-align: center;">{{ $item->price_per_unit * $item->quantity }} ₽</td>
+                </tr>
+            @endforeach
+        </tbody>
+    </table>
+
+    <div style="margin-top: 15px;">
+        <a href="{{ route('admin.orders') }}" class="btn-primary">← Назад к списку заказов</a>
+    </div>
+@endsection
+
+
+=== FILE: resources/views/admin/orders/create.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Новый заказ — Чудо Обувь')
+@section('header-title', 'Создание нового заказа')
+
+@section('content')
+    @if(session('error'))
+        <div style="background: #ff8080; padding: 10px; margin-bottom: 15px;">{{ session('error') }}</div>
+    @endif
+
+    <form action="{{ route('admin.orders.store') }}" method="POST" class="secondary-block">
+        @csrf
+
+        <div style="margin-bottom: 10px;">
+            <label>Привязать к пользователю (необязательно):</label><br>
+            <select name="user_id" id="userSelect" style="width: 100%; padding: 8px;">
+                <option value="">— Ввести ФИО вручную —</option>
+                @foreach($users as $u)
+                    <option value="{{ $u->id }}" data-surname="{{ $u->surname }}" data-name="{{ $u->name }}" data-patronymic="{{ $u->patronymic }}">
+                        {{ $u->surname }} {{ $u->name }} {{ $u->patronymic }} ({{ $u->login }})
+                    </option>
+                @endforeach
+            </select>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 15px;">
+            <div>
+                <label>Фамилия *:</label><br>
+                <input type="text" name="client_surname" id="surnameInput" required style="width: 100%; padding: 8px;">
+            </div>
+            <div>
+                <label>Имя *:</label><br>
+                <input type="text" name="client_name" id="nameInput" required style="width: 100%; padding: 8px;">
+            </div>
+            <div>
+                <label>Отчество:</label><br>
+                <input type="text" name="client_patronymic" id="patronymicInput" style="width: 100%; padding: 8px;">
+            </div>
+        </div>
+
+        <h3>Товарные позиции:</h3>
+        <div id="itemsContainer">
+            <div class="item-row" style="display: flex; gap: 10px; margin-bottom: 10px;">
+                <select name="items[0][variant_id]" required style="flex: 1; padding: 8px;">
+                    @foreach($variants as $v)
+                        <option value="{{ $v->id }}">
+                            {{ $v->product->name }} — Размер {{ $v->size }} ({{ $v->product->price }} ₽, ост: {{ $v->stock }} шт.)
+                        </option>
+                    @endforeach
+                </select>
+                <input type="number" name="items[0][quantity]" value="1" min="1" required style="width: 90px; padding: 8px;">
+            </div>
+        </div>
+
+        <button type="button" id="addItemBtn" class="btn-primary" style="margin-bottom: 15px;">+ Ещё позицию</button><br>
+
+        <button type="submit" class="btn-primary">Сохранить заказ</button>
+        <a href="{{ route('admin.orders') }}" class="btn-primary">Отмена</a>
+    </form>
+
+    <script>
+        // Автоподстановка ФИО при выборе клиента из списка
+        document.getElementById('userSelect').addEventListener('change', function() {
+            const opt = this.options[this.selectedIndex];
+            document.getElementById('surnameInput').value = opt.dataset.surname || '';
+            document.getElementById('nameInput').value = opt.dataset.name || '';
+            document.getElementById('patronymicInput').value = opt.dataset.patronymic || '';
+        });
+
+        // Добавление новой строки товара
+        let rowIndex = 1;
+        document.getElementById('addItemBtn').addEventListener('click', function() {
+            const container = document.getElementById('itemsContainer');
+            const firstRow = container.querySelector('.item-row').cloneNode(true);
+            firstRow.querySelector('select').name = `items[${rowIndex}][variant_id]`;
+            firstRow.querySelector('input').name = `items[${rowIndex}][quantity]`;
+            firstRow.querySelector('input').value = 1;
+            container.appendChild(firstRow);
+            rowIndex++;
+        });
+    </script>
+@endsection
+
+
+=== FILE: resources/views/admin/orders/edit.blade.php ===
+@extends('layouts.app')
+
+@section('title', 'Редактирование заказа №' . $order->id)
+@section('header-title', 'Редактирование заказа №' . $order->id)
+
+@section('content')
+    @if(session('error'))
+        <div style="background: #ff8080; padding: 10px; margin-bottom: 15px;">{{ session('error') }}</div>
+    @endif
+
+    <form action="{{ route('admin.orders.update', $order) }}" method="POST" class="secondary-block">
+        @csrf
+        @method('PUT')
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 12px;">
+            <div>
+                <label>Фамилия клиента *:</label><br>
+                <input type="text" name="client_surname" value="{{ old('client_surname', $order->client_surname) }}" required style="width: 100%; padding: 8px;">
+            </div>
+            <div>
+                <label>Имя клиента *:</label><br>
+                <input type="text" name="client_name" value="{{ old('client_name', $order->client_name) }}" required style="width: 100%; padding: 8px;">
+            </div>
+            <div>
+                <label>Отчество клиента:</label><br>
+                <input type="text" name="client_patronymic" value="{{ old('client_patronymic', $order->client_patronymic) }}" style="width: 100%; padding: 8px;">
+            </div>
+        </div>
+
+        <div style="margin-bottom: 15px; max-width: 300px;">
+            <label>Статус заказа *:</label><br>
+            <select name="status" style="width: 100%; padding: 8px;">
+                @foreach(['Новый', 'В обработке', 'Готов к выдаче', 'Выполнен', 'Отменен'] as $st)
+                    <option value="{{ $st }}" {{ $order->status === $st ? 'selected' : '' }}>{{ $st }}</option>
+                @endforeach
+            </select>
+        </div>
+
+        <h3>Состав заказа:</h3>
+        <div id="editItemsContainer">
+            @foreach($order->items as $index => $item)
+                <div class="item-row" style="display: flex; gap: 10px; align-items: center; margin-bottom: 10px;">
+                    <select name="items[{{ $index }}][variant_id]" required style="flex: 1; padding: 8px;">
+                        @foreach($variants as $v)
+                            <option value="{{ $v->id }}" {{ $item->product_variant_id == $v->id ? 'selected' : '' }}>
+                                {{ $v->product->name }} — Размер {{ $v->size }} ({{ $v->product->price }} ₽, на складе: {{ $v->stock }} шт.)
+                            </option>
+                        @endforeach
+                    </select>
+
+                    <input type="number" name="items[{{ $index }}][quantity]" value="{{ $item->quantity }}" min="1" required style="width: 90px; padding: 8px;">
+
+                    <button type="button" onclick="removeRow(this)" class="btn-primary" style="background: #ff8080; border: none; padding: 8px 12px;">✕</button>
+                </div>
+            @endforeach
+        </div>
+
+        <button type="button" id="addEditItemBtn" class="btn-primary" style="margin-bottom: 15px;">+ Добавить позицию</button><br>
+
+        <button type="submit" class="btn-primary">Сохранить изменения</button>
+        <a href="{{ route('admin.orders') }}" class="btn-primary">Отмена</a>
+    </form>
+
+        <script>
+        let editRowIndex = document.querySelectorAll('#editItemsContainer .item-row').length;
+
+        document.getElementById('addEditItemBtn').addEventListener('click', function() {
+            const container = document.getElementById('editItemsContainer');
+            const firstRow = container.querySelector('.item-row').cloneNode(true);
+            firstRow.querySelector('select').name = `items[${editRowIndex}][variant_id]`;
+            firstRow.querySelector('input').name = `items[${editRowIndex}][quantity]`;
+            firstRow.querySelector('input').value = 1;
+            container.appendChild(firstRow);
+            editRowIndex++;
+        });
+
+        function removeRow(btn) {
+            const rows = document.querySelectorAll('#editItemsContainer .item-row');
+            if (rows.length > 1) {
+                btn.closest('.item-row').remove();
+            } else {
+                alert('В заказе должна остаться хотя бы одна позиция.');
+            }
+        }
+    </script>
+@endsection
+
+
+=== FILE: routes/console.php ===
+<?php
+
+use Illuminate\Foundation\Inspiring;
+use Illuminate\Support\Facades\Artisan;
+
+Artisan::command('inspire', function () {
+    $this->comment(Inspiring::quote());
+})->purpose('Display an inspiring quote');
+
+
+=== FILE: routes/web.php ===
+<?php
+
+use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\ProductController;
+use App\Http\Controllers\AuthController;
+use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\CartController;
+use App\Http\Controllers\OrderController;
+use App\Http\Controllers\AdminOrderController;
+
+Route::get('/', [ProductController::class, 'index'])->name('home');
+
+Route::get('/login', [AuthController::class, 'showLogin'])->name('login');
+Route::post('/login', [AuthController::class, 'login']);
+Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
+
+Route::middleware('guest')->group(function () {
+    // Шаг 1: Логин, телефон, почта
+    Route::get('/register', [AuthController::class, 'showStep1'])->name('register');
+    Route::post('/register', [AuthController::class, 'postStep1'])->name('register.step1.post');
+
+    // Шаг 2: ФИО и пароль
+    Route::get('/register/step-2', [AuthController::class, 'showStep2'])->name('register.step2');
+    Route::post('/register/step-2', [AuthController::class, 'postStep2'])->name('register.step2.post');
+
+    // Восстановление пароля
+    Route::get('/forgot-password', [AuthController::class, 'showForgotPassword'])->name('password.request');
+    Route::post('/forgot-password', [AuthController::class, 'resetPassword'])->name('password.update.guest');
+
+});
+
+// Для Менеджера и Администратора (просмотр, состав, создание, удаление)
+Route::middleware(['auth', 'role:manager,admin'])->group(function () {
+    Route::get('/admin/orders', [AdminOrderController::class, 'index'])->name('admin.orders');
+    Route::get('/admin/orders/create', [AdminOrderController::class, 'create'])->name('admin.orders.create');
+    Route::post('/admin/orders', [AdminOrderController::class, 'store'])->name('admin.orders.store');
+    Route::get('/admin/orders/{order}', [AdminOrderController::class, 'show'])->name('admin.orders.show');
+    Route::delete('/admin/orders/{order}', [AdminOrderController::class, 'destroy'])->name('admin.orders.destroy');
+});
+
+// Только для Администратора (редактирование)
+Route::middleware(['auth', 'role:admin'])->group(function () {
+    Route::get('/admin/orders/{order}/edit', [AdminOrderController::class, 'edit'])->name('admin.orders.edit');
+    Route::put('/admin/orders/{order}', [AdminOrderController::class, 'update'])->name('admin.orders.update');
+});
+
+Route::middleware('auth')->group(function () {
+    Route::get('/profile', [ProfileController::class, 'index'])->name('profile');
+    Route::put('/profile', [ProfileController::class, 'update'])->name('profile.update');
+    Route::put('/profile/password', [ProfileController::class, 'updatePassword'])->name('profile.password');
+
+    Route::get('/cart', [CartController::class, 'index'])->name('cart.index');
+    Route::post('/cart/add', [CartController::class, 'add'])->name('cart.add');
+    Route::patch('/cart/update/{variantId}', [CartController::class, 'update'])->name('cart.update');
+    Route::delete('/cart/remove/{variantId}', [CartController::class, 'remove'])->name('cart.remove');
+    Route::delete('/cart/clear', [CartController::class, 'clear'])->name('cart.clear');
+    
+    Route::post('/orders', [OrderController::class, 'store'])->name('orders.store');
+    Route::patch('/orders/{order}/cancel', [OrderController::class, 'cancel'])->name('orders.cancel');
+});
+
